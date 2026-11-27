@@ -24,14 +24,17 @@ values of fully transparent (alpha 0) pixels, and two runs are byte-identical
    (type 2) when alpha is all 255, grey+alpha (type 4), RGBA (type 6), plus a
    `tRNS`-key form when only one transparent colour exists.
 3. **Filter** each form per scanline (None/Sub/Up/Average/Paeth, plus
-   minimum-sum, fewest-distinct-pairs and per-row brute-force choices) and
-   **screen** every candidate with real zlib level 6, keeping the best two.
-4. **Recompress** the winner with zlib level 9 (two memLevels, default and
-   filtered strategies) and with its own optimal-parse DEFLATE: a lazy LZ77
-   hash-chain parse in zlib's style plus a one-pass optimal-parse DP over
-   fixed-Huffman costs, dynamic Huffman with block splitting. The smaller
-   stream wins; the own stream is inflate-verified before use, so it can never
-   produce an invalid file.
+   fewest-distinct-pairs and per-row brute-force choices; minimum-sum too for
+   palette forms) and **screen** every candidate with real zlib level 6,
+   keeping the best two.
+4. **Recompress** the winner with zlib level 9 (two variants) and with its
+   own DEFLATE: a lazy LZ77 hash-chain parse in zlib's style plus a pruned
+   optimal-parse DP over fixed-Huffman costs — match searches only at the
+   greedy parse's symbol starts, over a complete hash history — with dynamic
+   Huffman and block splitting. The
+   smaller stream wins; the own stream is inflate-verified before use, so it
+   can never produce an invalid file. The pruning keeps the whole set far
+   inside the 60 s wall budget at a small size cost.
 5. **Encode** the PNG itself (only IHDR/PLTE/tRNS/IDAT/IEND chunks, correct CRC,
    bit depth 8, non-interlaced).
 
@@ -48,14 +51,15 @@ Node 22 or newer. No `npm install`, no network access.
 | instance | bytes | points |
 |----------|------:|-------:|
 | i001 | 12,496 | 718.37 |
-| i002 | 50,550 | 721.30 |
-| i003 | 103,025 | 696.74 |
-| i004 | 101,887 | 718.75 |
+| i002 | 51,852 | 705.54 |
+| i003 | 106,700 | 674.03 |
+| i004 | 106,115 | 693.24 |
 | i005 | 16,552 | 742.25 |
-| i006 | 177,683 | 694.05 |
-| i007 | 60,890 | 701.87 |
+| i006 | 178,840 | 689.89 |
+| i007 | 60,935 | 701.40 |
 | i008 | 24,897 | 714.16 |
 
-**Total: 713,436** (8/8 exact, passed = 1), versus the fixed-Paeth baseline
-420,399. Wall time ~41 s for the 8-image practice set (limit 60 s); two runs
-are byte-identical.
+**Total: 704,861** (8/8 exact, passed = 1), versus the fixed-Paeth baseline
+420,399. Wall time ~11 s for the 8-image practice set (limit 60 s); two runs
+are byte-identical. (Round 2 trades ~1% of score for a ~4x wall margin: the
+round-1 build's ~41 s practice wall timed out on the slower grading machine.)

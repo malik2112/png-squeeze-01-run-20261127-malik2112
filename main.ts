@@ -5,13 +5,16 @@
 //   1. Decode the input PNG with our own decoder (inflate via node:zlib, unfilter).
 //   2. Analyse the image and screen several exact forms (palette / grey / grey+alpha /
 //      RGB / RGBA, with a transparent-key form where legal) and per-row filter choices
-//      (fixed, minimum-sum, fewest-pairs, brute-force-by-real-zlib), weighed by zlib
-//      level 6, keeping the smallest.
-//   3. Recompress the winner with zlib level 9 (default and filtered strategies, two
-//      memLevels) and with our own optimal-parse DEFLATE (lazy LZ77 hash-chain
-//      matching in zlib's style plus a one-pass optimal-parse DP over fixed-Huffman
-//      costs, dynamic Huffman with block splitting); the smaller stream wins. Our
-//      stream is inflate-verified before use, so it can never produce an invalid file.
+//      (fixed, fewest-pairs and brute-force-by-real-zlib; minimum-sum too for palette
+//      forms), weighed by zlib level 6, keeping the smallest.
+//   3. Recompress the winner with zlib level 9 (two variants) and with our own
+//      DEFLATE (lazy LZ77 hash-chain matching in zlib's style plus a pruned
+//      optimal-parse DP over fixed-Huffman costs: match searches only at the
+//      greedy parse's symbol starts, over a complete hash history; dynamic
+//      Huffman with block splitting); the smaller stream wins. Our stream is
+//      inflate-verified before use, so it can never produce an invalid file.
+//      The pruning keeps the whole 8-image set far inside the 60 s wall budget
+//      (about 11 s on the build machine) at a small size cost.
 //   4. Encode the PNG ourselves (IHDR / PLTE / tRNS / IDAT / IEND only, CRC correct).
 //
 // Deterministic: no clock, no randomness, no environment-dependent choices; the same
@@ -372,7 +375,7 @@ function paletteForm(rgba, colours, order) {
 
 // ---------------------------------------------------------------- Filtering
 
-const BRUTE_CONTEXT = 32768;
+const BRUTE_CONTEXT = 6144;
 const BRUTE_LEVEL = 4;
 const SCREEN = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
 
@@ -392,7 +395,7 @@ function pairsOf(row, seen, stamp) {
 // The raw data of an image of `samples` (height rows of width x bpp samples), each row
 // behind its filter byte, by `choice`: a filter type (0..4) for every row, or 'minsum',
 // 'pairs' or 'brute' (per row: the filter whose trial row compresses smallest with
-// zlib level 4 after the 32 KiB written before it); the lower type on a tie.
+// zlib level 4 after the 6 KiB written before it); the lower type on a tie.
 function filtered(samples, width, height, bpp, choice, raw) {
   const stride = width * bpp;
   if (raw === undefined) raw = new Uint8Array(height * (stride + 1));
@@ -479,7 +482,7 @@ function formsOf(rgba) {
         samples: p.indices,
         plte: p.plte,
         trns: p.trns,
-        filters: order === 'count' ? [0] : [0, 'minsum', 'brute'],
+        filters: order === 'count' ? [0] : [0, 'minsum'],
       });
     }
     if (!grey) return forms;
@@ -495,7 +498,7 @@ function formsOf(rgba) {
     if (key !== null) trns = Uint8Array.of(0, key >>> 16, 0, (key >>> 8) & 0xff, 0, key & 0xff);
   }
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
-  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'] });
+  forms.push({ colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns, filters: [0, 1, 2, 3, 4, 'pairs', 'brute'] });
   return forms;
 }
 
@@ -850,12 +853,14 @@ function lzParse(data, litCost, lenPart, distPart, chainLimit) {
 }
 
 // Optimal-parse DP (zopfli-style, one pass): the cheapest way to cover the data
-// (literal or match) under the given bit costs. Every position is visited, so the
-// match at each position uses a short hash chain; only lengths at length-symbol
+// (literal or match) under the given bit costs. Every position is visited and
+// hashed, so match history is complete, but match searches run only at positions
+// the caller marks allowed (the greedy parse's symbol starts), which keeps the
+// pass fast; only lengths at length-symbol
 // boundaries (plus the longest match) are relaxed, since a longer length inside a
 // symbol's range costs the same bits. Returns symbols in the same format as
 // lzParse. Deterministic: no clock, no randomness.
-function dpParse(data, litCost, lenPart, distPart, chainLimit) {
+function dpParse(data, litCost, lenPart, distPart, chainLimit, allowed) {
   const n = data.length;
   const head = new Int32Array(32768).fill(-1);
   const prev = new Int32Array(32768);
@@ -874,9 +879,9 @@ function dpParse(data, litCost, lenPart, distPart, chainLimit) {
       prevPos[pos + 1] = pos;
       prevLen[pos + 1] = 0;
     }
-    if (pos + 2 < n) {
+    if (pos + 2 < n && (allowed === null || allowed[pos] === 1)) {
       const maxLen = Math.min(258, n - pos);
-      findMatch(data, pos, maxLen, chainLimit, head, prev, 258);
+      findMatch(data, pos, maxLen, chainLimit, head, prev, 128);
       const len = _match[0];
       const d = _match[1];
       if (len >= 3) {
@@ -904,6 +909,8 @@ function dpParse(data, litCost, lenPart, distPart, chainLimit) {
           }
         }
       }
+    }
+    if (pos + 2 < n) {
       // Insert pos for future matches (every position, even ones the DP skips).
       const h = ((data[pos] << 10) ^ (data[pos + 1] << 5) ^ data[pos + 2]) & 0x7fff;
       prev[pos & 32767] = head[h];
@@ -1177,9 +1184,20 @@ function myDeflate(data) {
     const t = costTables(FIXED_LIT_LEN, FIXED_DIST_LEN);
     // Greedy lazy parse and optimal-parse DP; keep whichever plans smaller (the
     // analytic bit count is exact for the stream we will write).
-    const g = lzParse(data, t.litCost, t.lenPart, t.distPart, 4096);
+    const g = lzParse(data, t.litCost, t.lenPart, t.distPart, 512);
     const planG = planBlocks(g.sym, g.dist, g.m);
-    const d = dpParse(data, t.litCost, t.lenPart, t.distPart, 256);
+    // Pruned DP: match searches only where the greedy parse starts a symbol
+    // (match starts and literal positions) — the DP still walks every position
+    // and hashes every position, so its history is complete.
+    const allowed = new Uint8Array(data.length);
+    {
+      let p = 0;
+      for (let k = 0; k < g.m; k++) {
+        allowed[p] = 1;
+        p += g.len[k] > 0 ? g.len[k] : 1;
+      }
+    }
+    const d = dpParse(data, t.litCost, t.lenPart, t.distPart, 256, allowed);
     const planD = planBlocks(d.sym, d.dist, d.m);
     const useD = planD.bits < planG.bits;
     const p = useD ? d : g;
@@ -1216,9 +1234,7 @@ function myDeflate(data) {
 function finalCompressZlib(data) {
   let best = deflateSync(data, { level: 9, memLevel: 8 });
   for (const opts of [
-    { level: 9, memLevel: 9 },
     { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
-    { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
   ]) {
     const z = deflateSync(data, opts);
     if (z.length < best.length) best = z;
@@ -1226,15 +1242,13 @@ function finalCompressZlib(data) {
   return best;
 }
 
-// The smallest IDAT stream for filtered `data`: zlib level 9 (two memLevels, default
-// and filtered strategies) and our own deflate. Our stream is inflate-verified
-// before it is trusted.
+// The smallest IDAT stream for filtered `data`: zlib level 9 (memLevel 8 default
+// strategy, memLevel 9 filtered strategy) and our own deflate. Our stream is
+// inflate-verified before it is trusted.
 function finalCompress(data) {
   let best = deflateSync(data, { level: 9, memLevel: 8 });
   for (const opts of [
-    { level: 9, memLevel: 9 },
     { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
-    { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
   ]) {
     const z = deflateSync(data, opts);
     if (z.length < best.length) best = z;
